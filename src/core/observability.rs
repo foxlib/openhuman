@@ -61,6 +61,15 @@ pub enum ExpectedErrorKind {
     LocalAiBinaryMissing,
     BackendUserError,
     LocalAiCapabilityUnavailable,
+    /// The user's backend session expired (or never existed) — surfaced as
+    /// `401 Unauthorized` from the OpenHuman backend / inference endpoint, or
+    /// as a pre-flight "no session token stored" guard from any RPC handler
+    /// that requires a session. The credentials subscriber already clears the
+    /// stored token and flips the scheduler-gate signed-out override; Sentry
+    /// has no remediation path for an expected logged-out transition.
+    ///
+    /// Drops OPENHUMAN-TAURI-25 / -1Q / -27 / -1G (~185 events/day combined).
+    SessionExpired,
 }
 
 pub fn expected_error_kind(message: &str) -> Option<ExpectedErrorKind> {
@@ -86,7 +95,41 @@ pub fn expected_error_kind(message: &str) -> Option<ExpectedErrorKind> {
     if is_local_ai_capability_unavailable_message(&lower) {
         return Some(ExpectedErrorKind::LocalAiCapabilityUnavailable);
     }
+    if is_session_expired_message(&lower) {
+        return Some(ExpectedErrorKind::SessionExpired);
+    }
     None
+}
+
+/// Detect the canonical "session expired / no session" surface across the
+/// three emit-sites that surface 401 / no-token conditions:
+///
+/// - **Backend body** (OPENHUMAN-TAURI-25 / -1Q / -27): the OpenHuman backend
+///   returns `401 Unauthorized` with body
+///   `{"success":false,"error":"Session expired. Please log in again."}`.
+///   Both `llm_provider.native_chat` / `streaming_chat` and
+///   `backend_api.authed_json` surface the body verbatim inside their
+///   error string, so substring matching on the lowercased phrase catches
+///   every wrapping.
+/// - **Pre-flight guard** (OPENHUMAN-TAURI-1G): handlers that require a
+///   logged-in user (`socket.connect_with_session`, …) return
+///   `"no session token stored — user must log in first"` before any HTTP
+///   call. The token store itself emits the same kind of marker.
+/// - **Legacy / cross-surface sentinels** retained for compatibility with
+///   `core::jsonrpc::is_session_expired_error` so any caller that bubbles
+///   one of those forms up still classifies as expected.
+///
+/// All matchers run against the already-lowercased `lower` to keep the
+/// classifier substring-based and cheap. We deliberately do NOT match on
+/// `"401"` alone — a status code mention without one of these markers is
+/// real auth misconfiguration (wrong API key for a third-party provider)
+/// and must still page Sentry.
+fn is_session_expired_message(lower: &str) -> bool {
+    lower.contains("session expired. please log in again.")
+        || lower.contains("no session token stored")
+        || lower.contains("no backend session token")
+        || lower.contains("session jwt required")
+        || lower.contains("session_expired:")
 }
 
 /// Detect transport-level connection failures that fire before any HTTP status
@@ -321,6 +364,23 @@ fn report_expected_message(kind: ExpectedErrorKind, message: &str, domain: &str,
                 "[observability] {domain}.{operation} skipped expected local-ai capability-unavailable error: {message}"
             );
         }
+        ExpectedErrorKind::SessionExpired => {
+            // Expected user-state transition: the backend session JWT
+            // expired (or the user was never signed in on this device).
+            // The credentials subscriber clears the stored token and
+            // flips the scheduler-gate signed-out override; the UI
+            // re-auths. Sentry has no remediation path for a logged-out
+            // transition — drops OPENHUMAN-TAURI-25 / -1Q / -27 / -1G
+            // (~185 events combined) without losing any actionable
+            // signal. Log at info so the breadcrumb still appears in
+            // local logs for support triage.
+            tracing::info!(
+                domain = domain,
+                operation = operation,
+                error = %message,
+                "[observability] {domain}.{operation} skipped expected session-expired error: {message}"
+            );
+        }
     }
 }
 
@@ -435,6 +495,72 @@ pub fn is_max_iterations_event(event: &sentry::protocol::Event<'_>) -> bool {
         .into_iter()
         .flatten()
         .any(crate::openhuman::agent::error::is_max_iterations_error)
+}
+
+/// Returns true when a Sentry event is a backend / inference 401 whose body
+/// carries the canonical "Session expired" sentinel, or a pre-flight
+/// "no session token stored" guard from an RPC handler.
+///
+/// Defense-in-depth filter for the Sentry `before_send` hook: the primary
+/// suppression lives at the emit sites in
+/// `openhuman::providers::compatible` (native_chat / streaming_chat) and
+/// `api::rest::authed_json`, plus `core::observability::report_error_or_expected`
+/// for the rpc dispatcher. This filter catches any future call site that
+/// re-emits the same shape without going through those funnels — e.g. a
+/// new domain that calls `report_error` directly with a wrapped 401 body —
+/// and keeps OPENHUMAN-TAURI-25 / -1Q / -27 / -1G permanently off Sentry
+/// without requiring touch-ups at each new site.
+///
+/// Match strategy:
+/// 1. **Status 401 from a domain that emits session-expired** — providers,
+///    backend API, or rpc dispatcher. Bare 401 from `composio` /
+///    `integrations` (third-party OAuth) is intentionally NOT classified
+///    here — those are real auth misconfigurations.
+/// 2. **Message-body match** on `event.message` / first exception value —
+///    same substring set as the call-site classifier so the runtime path
+///    is in sync.
+///
+/// Both legs require a domain match so an unrelated subsystem emitting a
+/// 401 for its own reasons doesn't get silently dropped.
+pub fn is_session_expired_event(event: &sentry::protocol::Event<'_>) -> bool {
+    let tags = &event.tags;
+    let Some(domain) = tags.get("domain").map(String::as_str) else {
+        return false;
+    };
+    // Scope: only the three domains that surface session-expired today.
+    // `composio` 401 is real OAuth-state-actionable; do NOT classify it here.
+    if !matches!(domain, "llm_provider" | "backend_api" | "rpc") {
+        return false;
+    }
+
+    // Leg 1: status=401 + matching message body.
+    let status_is_401 = tags
+        .get("status")
+        .and_then(|s| s.parse::<u16>().ok())
+        .is_some_and(|code| code == 401);
+
+    // Leg 2: scan message body (handles the pre-flight "no session token
+    // stored" path which has no HTTP status, and any caller that bubbles
+    // the backend body up without preserving the status tag).
+    let direct = event.message.as_deref();
+    let from_exception = event.exception.last().and_then(|e| e.value.as_deref());
+    let body_matches = [direct, from_exception]
+        .into_iter()
+        .flatten()
+        .any(|msg| is_session_expired_message(&msg.to_ascii_lowercase()));
+
+    if status_is_401 && body_matches {
+        return true;
+    }
+
+    // For the pre-flight rpc path there's no status tag — accept on body
+    // alone, scoped to the rpc dispatcher (other domains don't emit the
+    // "no session token stored" sentinel).
+    if domain == "rpc" && body_matches {
+        return true;
+    }
+
+    false
 }
 
 pub fn is_transient_http_status(status: &str) -> bool {
@@ -864,6 +990,186 @@ mod tests {
             expected_error_kind("whisper.cpp returned empty transcript"),
             None
         );
+    }
+
+    #[test]
+    fn classifies_session_expired_errors() {
+        // OPENHUMAN-TAURI-25 / -27: `OpenHuman API error (401 Unauthorized):
+        // {"success":false,"error":"Session expired. Please log in again."}`
+        // surfaced by `llm_provider.native_chat` / `streaming_chat`.
+        assert_eq!(
+            expected_error_kind(
+                "OpenHuman API error (401 Unauthorized): {\"success\":false,\"error\":\"Session expired. Please log in again.\"}"
+            ),
+            Some(ExpectedErrorKind::SessionExpired),
+            "provider 401 with backend session-expired body must classify"
+        );
+        // OPENHUMAN-TAURI-1Q: `backend_api.authed_json` returns
+        // `GET /teams/me/usage failed (401 Unauthorized): {...}` with the
+        // same body. Must classify the same way regardless of wrapping.
+        assert_eq!(
+            expected_error_kind(
+                "GET /teams/me/usage failed (401 Unauthorized): {\"success\":false,\"error\":\"Session expired. Please log in again.\"}"
+            ),
+            Some(ExpectedErrorKind::SessionExpired)
+        );
+        // OPENHUMAN-TAURI-1G: pre-flight rpc guard from
+        // `socket::schemas::connect_with_session` — no HTTP call, just a
+        // missing-token short-circuit.
+        assert_eq!(
+            expected_error_kind("no session token stored — user must log in first"),
+            Some(ExpectedErrorKind::SessionExpired)
+        );
+        // Wrapped by the rpc dispatcher (real production wrapping):
+        //   `"rpc.invoke_method failed: no session token stored — user must log in first"`.
+        assert_eq!(
+            expected_error_kind(
+                "rpc.invoke_method failed: no session token stored — user must log in first"
+            ),
+            Some(ExpectedErrorKind::SessionExpired)
+        );
+        // Legacy sentinels still classify (kept in sync with
+        // `core::jsonrpc::is_session_expired_error`).
+        for raw in [
+            "No backend session token in store",
+            "session JWT required",
+            "SESSION_EXPIRED: backend session not active — sign in to resume LLM work",
+        ] {
+            assert_eq!(
+                expected_error_kind(raw),
+                Some(ExpectedErrorKind::SessionExpired),
+                "legacy session-expired sentinel must classify: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn does_not_classify_unrelated_401s_as_session_expired() {
+        // A bare 401 from a third-party provider (OpenAI / Anthropic) with
+        // a real auth-config message is actionable — must NOT be silenced.
+        assert_eq!(
+            expected_error_kind("OpenAI API error (401): unauthorized"),
+            None
+        );
+        // A wrong-API-key body from a non-backend provider must still page.
+        assert_eq!(
+            expected_error_kind(
+                "Anthropic API error (401 Unauthorized): {\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}"
+            ),
+            None
+        );
+        // Free-form prose mentioning "401" must not match.
+        assert_eq!(
+            expected_error_kind("see runbook for 401 handling at https://example.com/401"),
+            None
+        );
+        // Status-only message without the session-expired body must not match.
+        assert_eq!(expected_error_kind("got 401 and unauthorized body"), None);
+    }
+
+    #[test]
+    fn session_expired_filter_drops_provider_401_with_body() {
+        // OPENHUMAN-TAURI-25 shape — llm_provider 401 with the canonical
+        // backend body. Must classify as session-expired in before_send.
+        let event = event_with_tags_and_message(
+            &[
+                ("domain", "llm_provider"),
+                ("failure", "non_2xx"),
+                ("status", "401"),
+            ],
+            "OpenHuman API error (401 Unauthorized): {\"success\":false,\"error\":\"Session expired. Please log in again.\"}",
+        );
+        assert!(is_session_expired_event(&event));
+    }
+
+    #[test]
+    fn session_expired_filter_drops_backend_api_401_with_body() {
+        // OPENHUMAN-TAURI-1Q shape — backend_api.authed_json 401.
+        let event = event_with_tags_and_message(
+            &[
+                ("domain", "backend_api"),
+                ("failure", "non_2xx"),
+                ("status", "401"),
+            ],
+            "GET /teams/me/usage failed (401 Unauthorized): {\"success\":false,\"error\":\"Session expired. Please log in again.\"}",
+        );
+        assert!(is_session_expired_event(&event));
+    }
+
+    #[test]
+    fn session_expired_filter_drops_rpc_pre_flight() {
+        // OPENHUMAN-TAURI-1G shape — rpc dispatcher with the pre-flight
+        // "no session token stored" guard. No HTTP status tag exists on
+        // this event (the report fires before any network I/O), so the
+        // filter must accept on body alone when domain=rpc.
+        let event = event_with_tags_and_message(
+            &[("domain", "rpc"), ("method", "openhuman.socket_connect")],
+            "rpc.invoke_method failed: no session token stored — user must log in first",
+        );
+        assert!(is_session_expired_event(&event));
+    }
+
+    #[test]
+    fn session_expired_filter_keeps_unrelated_401s() {
+        // Third-party provider 401 — real auth misconfiguration, must page.
+        let event = event_with_tags_and_message(
+            &[
+                ("domain", "llm_provider"),
+                ("failure", "non_2xx"),
+                ("status", "401"),
+            ],
+            "OpenAI API error (401 Unauthorized): {\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}",
+        );
+        assert!(
+            !is_session_expired_event(&event),
+            "third-party 401 without session-expired body must reach Sentry"
+        );
+
+        // 401 from a domain we don't classify (composio OAuth handshake).
+        let composio_event = event_with_tags_and_message(
+            &[
+                ("domain", "composio"),
+                ("failure", "non_2xx"),
+                ("status", "401"),
+            ],
+            "Backend returned 401 Unauthorized for POST /agent-integrations/composio/authorize: {\"success\":false,\"error\":\"Session expired. Please log in again.\"}",
+        );
+        assert!(
+            !is_session_expired_event(&composio_event),
+            "composio domain is out of scope — must surface for actionable triage"
+        );
+    }
+
+    #[test]
+    fn session_expired_filter_keeps_non_401_with_matching_body() {
+        // Defense-in-depth: a 200 / 500 / etc. event whose body happens
+        // to mention "Session expired" (e.g. an upstream log-line being
+        // re-emitted) must NOT be silenced. We only drop when the status
+        // tag actually says 401 (or no status, on the rpc pre-flight
+        // path).
+        let event = event_with_tags_and_message(
+            &[
+                ("domain", "llm_provider"),
+                ("failure", "non_2xx"),
+                ("status", "500"),
+            ],
+            "OpenHuman API error (500): upstream proxy logged \"Session expired. Please log in again.\" earlier",
+        );
+        assert!(
+            !is_session_expired_event(&event),
+            "500 with incidental session-expired phrase must not be silenced"
+        );
+    }
+
+    #[test]
+    fn session_expired_filter_keeps_event_with_no_domain_tag() {
+        // Missing domain tag — defensive: surface so we can fix the
+        // tag emission, don't silently drop.
+        let event = event_with_tags_and_message(
+            &[("failure", "non_2xx"), ("status", "401")],
+            "Session expired. Please log in again.",
+        );
+        assert!(!is_session_expired_event(&event));
     }
 
     #[test]

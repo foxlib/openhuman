@@ -401,7 +401,12 @@ impl OpenAiCompatibleProvider {
             let sanitized = super::sanitize_api_error(&error);
             let message = format!("{} Responses API error: {sanitized}", self.name);
             if super::should_report_provider_http_failure(status) {
-                crate::core::observability::report_error(
+                // Demote backend session-expired 401s ("Session expired.
+                // Please log in again." body) to info-level via
+                // `report_error_or_expected`. Real third-party auth
+                // failures (invalid x-api-key etc.) still report normally.
+                // Drops OPENHUMAN-TAURI-25 / -27 on the responses_api path.
+                crate::core::observability::report_error_or_expected(
                     message.as_str(),
                     "llm_provider",
                     "responses_api",
@@ -737,7 +742,11 @@ impl OpenAiCompatibleProvider {
                 self.name, status, sanitized
             );
             if super::should_report_provider_http_failure(status) {
-                crate::core::observability::report_error(
+                // Demote backend session-expired 401s to info via the
+                // classifier. Drops OPENHUMAN-TAURI-25 / -27 on the
+                // streaming_chat path (the canonical backend-inference
+                // emit site).
+                crate::core::observability::report_error_or_expected(
                     message.as_str(),
                     "llm_provider",
                     "streaming_chat",
@@ -1191,7 +1200,11 @@ impl Provider for OpenAiCompatibleProvider {
             let status_str = status.as_u16().to_string();
             let message = format!("{} API error ({status}): {sanitized}", self.name);
             if super::should_report_provider_http_failure(status) {
-                crate::core::observability::report_error(
+                // Same demotion as the streaming/responses paths — a backend
+                // 401 with "Session expired" body is a logged-out transition,
+                // not a code bug. Drops OPENHUMAN-TAURI-25 / -27 on the
+                // chat_completions path.
+                crate::core::observability::report_error_or_expected(
                     message.as_str(),
                     "llm_provider",
                     "chat_completions",
@@ -1575,7 +1588,10 @@ impl Provider for OpenAiCompatibleProvider {
             let status_str = status.as_u16().to_string();
             let message = format!("{} API error ({status}): {sanitized}", self.name);
             if super::should_report_provider_http_failure(status) {
-                crate::core::observability::report_error(
+                // Same demotion as streaming/responses/chat_completions —
+                // backend session-expired 401s drop to info via the
+                // classifier (OPENHUMAN-TAURI-25 / -27).
+                crate::core::observability::report_error_or_expected(
                     message.as_str(),
                     "llm_provider",
                     "native_chat",
@@ -1702,7 +1718,10 @@ impl Provider for OpenAiCompatibleProvider {
                 let sanitized_error = super::sanitize_api_error(&raw_error);
                 let message = format!("{}: {}", status, sanitized_error);
                 if super::should_report_provider_http_failure(status) {
-                    crate::core::observability::report_error(
+                    // Same demotion as the sync paths — backend
+                    // session-expired 401s drop via the classifier
+                    // (OPENHUMAN-TAURI-25 / -27 on the stream_chat path).
+                    crate::core::observability::report_error_or_expected(
                         message.as_str(),
                         "llm_provider",
                         "stream_chat",

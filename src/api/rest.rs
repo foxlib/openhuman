@@ -489,14 +489,22 @@ impl BackendOAuthClient {
                     url.path(),
                 );
             } else {
-                crate::core::observability::report_error(
-                    format!(
-                        "{} {} failed ({status}); response_body_len={}",
-                        method.as_str(),
-                        url.path(),
-                        text.len()
-                    )
-                    .as_str(),
+                // Embed the sanitized response body so the observability
+                // classifier can recognise `"Session expired. Please log in
+                // again."` and demote it to info-level. Without the body,
+                // the message would just say `response_body_len=N` and
+                // every backend session-expired 401 (OPENHUMAN-TAURI-1Q on
+                // GET /teams/me/usage and siblings) would surface to
+                // Sentry. `sanitize_api_error` scrubs secrets and truncates
+                // to MAX_API_ERROR_CHARS so no PII / token leaks through.
+                let sanitized = crate::openhuman::providers::ops::sanitize_api_error(&text);
+                let message = format!(
+                    "{} {} failed ({status}): {sanitized}",
+                    method.as_str(),
+                    url.path(),
+                );
+                crate::core::observability::report_error_or_expected(
+                    message.as_str(),
                     "backend_api",
                     "authed_json",
                     &[

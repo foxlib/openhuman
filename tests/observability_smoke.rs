@@ -8,7 +8,7 @@
 //! and aggregate `all_exhausted` events still surface.
 
 use openhuman_core::core::observability::{
-    is_transient_backend_api_failure, is_transient_integrations_failure,
+    is_session_expired_event, is_transient_backend_api_failure, is_transient_integrations_failure,
     is_transient_provider_http_failure,
 };
 use sentry::protocol::Event;
@@ -58,6 +58,7 @@ fn count_captured(events: Vec<Event<'static>>) -> usize {
             if is_transient_provider_http_failure(&event)
                 || is_transient_backend_api_failure(&event)
                 || is_transient_integrations_failure(&event)
+                || is_session_expired_event(&event)
             {
                 None
             } else {
@@ -198,5 +199,44 @@ fn keeps_event_missing_status_tag() {
         count_captured(vec![event]),
         1,
         "event without status tag must not be silently dropped"
+    );
+}
+
+#[test]
+fn drops_session_expired_provider_401_event() {
+    // OPENHUMAN-TAURI-25 / -27 shape — backend inference 401 whose body
+    // carries "Session expired. Please log in again." Reaches the runtime
+    // before_send → must be filtered.
+    let event = event_with_tags_and_message(
+        &[
+            ("domain", "llm_provider"),
+            ("failure", "non_2xx"),
+            ("status", "401"),
+        ],
+        "OpenHuman API error (401 Unauthorized): {\"success\":false,\"error\":\"Session expired. Please log in again.\"}",
+    );
+    assert_eq!(
+        count_captured(vec![event]),
+        0,
+        "backend session-expired 401 must be dropped in before_send"
+    );
+}
+
+#[test]
+fn keeps_non_session_expired_401_event() {
+    // Third-party provider 401 with a real auth-config message (invalid
+    // API key) must still reach Sentry — actionable signal, not noise.
+    let event = event_with_tags_and_message(
+        &[
+            ("domain", "llm_provider"),
+            ("failure", "non_2xx"),
+            ("status", "401"),
+        ],
+        "Anthropic API error (401 Unauthorized): {\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}",
+    );
+    assert_eq!(
+        count_captured(vec![event]),
+        1,
+        "third-party 401 without session-expired body must reach Sentry"
     );
 }
